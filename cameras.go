@@ -33,7 +33,21 @@ const (
 
 // parseHost splits "host", "host:port", "[v6addr]:port" or a bare IPv6
 // address into its host and port, defaulting the port to 554.
-func parseHost(s string) (string, int, error) {
+func parseHost(s string) (string, int, error) { return parseHostDefault(s, defaultPort) }
+
+// parseAddr is parseHost for an address that can start with tapo://, which
+// sets the protocol to protoTapo and the default port to match.
+func parseAddr(s string) (proto, host string, port int, err error) {
+	s = strings.TrimSpace(s)
+	if len(s) >= len(tapoScheme) && strings.EqualFold(s[:len(tapoScheme)], tapoScheme) {
+		host, port, err = parseHostDefault(strings.TrimSuffix(s[len(tapoScheme):], "/"), tapoPort)
+		return protoTapo, host, port, err
+	}
+	host, port, err = parseHost(s)
+	return "", host, port, err
+}
+
+func parseHostDefault(s string, defPort int) (string, int, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", 0, errors.New("host is empty")
@@ -50,7 +64,7 @@ func parseHost(s string) (string, int, error) {
 		return "", 0, fmt.Errorf("invalid host %q: missing hostname", s)
 	}
 	if portStr == "" {
-		return host, defaultPort, nil
+		return host, defPort, nil
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 1 || port > 65535 {
@@ -64,6 +78,7 @@ func parseHost(s string) (string, int, error) {
 // password is in the system keyring under keyringService and keyringUser.
 type savedCamera struct {
 	Name             string    `json:"name"`
+	Protocol         string    `json:"protocol,omitempty"` // as config.proto
 	Host             string    `json:"host"`
 	Port             int       `json:"port"`
 	User             string    `json:"user,omitempty"`
@@ -112,13 +127,17 @@ func validCameraName(name string, cams []savedCamera, except string) error {
 	return nil
 }
 
-// addr renders host[:port] in the form parseHost accepts, leaving out the
-// default port.
+// addr renders [tapo://]host[:port] in the form parseAddr accepts, leaving
+// out the default port.
 func (c savedCamera) addr() string {
-	if c.Port != defaultPort || strings.Contains(c.Host, ":") {
-		return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	scheme, defPort := "", defaultPort
+	if c.Protocol == protoTapo {
+		scheme, defPort = tapoScheme, tapoPort
 	}
-	return c.Host
+	if c.Port != defPort || strings.Contains(c.Host, ":") {
+		return scheme + net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
+	}
+	return scheme + c.Host
 }
 
 // addrOrEmpty is addr, or "" for a camera with no host yet.
@@ -129,10 +148,11 @@ func (c savedCamera) addrOrEmpty() string {
 	return c.addr()
 }
 
-// label renders the camera's connection as [user@]host[:port]/stream.
+// label renders the camera's connection as [user@]host[:port]/stream, or
+// tapo://host[:port]/stream, as the user of Tapo cameras is always the same.
 func (c savedCamera) label() string {
 	addr := c.addr()
-	if c.User != "" {
+	if c.User != "" && c.Protocol != protoTapo {
 		addr = c.User + "@" + addr
 	}
 	return addr + "/" + strings.TrimPrefix(c.Stream, "/")
@@ -157,12 +177,12 @@ func (c savedCamera) dropPassword() error {
 }
 
 func (c savedCamera) config(base config) config {
-	base.camera, base.host, base.port, base.user, base.stream = c.Name, c.Host, c.Port, c.User, c.Stream
+	base.camera, base.proto, base.host, base.port, base.user, base.stream = c.Name, c.Protocol, c.Host, c.Port, c.User, c.Stream
 	return base
 }
 
 func cameraFromConfig(cfg config) savedCamera {
-	return savedCamera{Name: cfg.camera, Host: cfg.host, Port: cfg.port, User: cfg.user, Stream: cfg.stream}
+	return savedCamera{Name: cfg.camera, Protocol: cfg.proto, Host: cfg.host, Port: cfg.port, User: cfg.user, Stream: cfg.stream}
 }
 
 // camerasPath is where previously opened cameras are remembered.

@@ -1,6 +1,7 @@
 # peep
 
-A small, low-latency viewer for RTSP camera feeds.
+A small, low-latency viewer for RTSP camera feeds, and for battery-powered
+[Tapo cameras](#tapo-cameras-without-rtsp), which have no RTSP.
 
 ffmpeg decodes the stream and pipes raw frames to peep, which smooths out
 network jitter with a short playback buffer and draws the video with SDL3.
@@ -98,6 +99,36 @@ Cameras are saved under a name you choose, such as `frontdoor`.
 In the wizard, enter moves to the next step and esc goes back. The host can
 include a port (`host:port`, with `[addr]:port` for IPv6). If it does not, the
 port defaults to **554**.
+
+### Tapo cameras without RTSP
+
+TP-Link's battery and solar Tapo cameras, such as the SolarCam C402, don't
+support RTSP. peep can show their live video over the protocol the Tapo app
+uses on the local network. To add one:
+
+1. In the Tapo app, turn on **Third-Party Compatibility** under Third-Party
+   Services. Without it, cameras refuse even the right password.
+2. Find the camera's IP address in its device info in the app. Reserving it
+   in your router keeps it from changing.
+3. In peep's wizard, enter the host as `tapo://192.168.1.60`. The stream is
+   `hd` (the default) or `sd`, and the password is the one for your **Tapo
+   account**. No username is needed.
+
+Everything else, including detection and clips, works as with other cameras.
+Some things to know:
+
+- The camera sleeps when nobody is watching. peep wakes it, which can take a
+  few seconds, and **keeps it awake while the window is open**, which uses its
+  battery. `sd` should use less.
+- Detection therefore only works while peep is open. peep does not read the
+  events the camera records by itself; use the Tapo app for those.
+- Cameras allow few viewers at once, so peep and the app can get in each
+  other's way.
+- Cameras paired through a Tapo hub are not supported.
+
+The protocol is undocumented, and a firmware update could break it. peep's
+implementation follows [go2rtc](https://github.com/AlexxIT/go2rtc) and
+[pytapo](https://github.com/JurajNyiri/pytapo).
 
 ### Flags
 

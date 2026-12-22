@@ -1,4 +1,4 @@
-// Command peep displays a live RTSP camera feed in a window.
+// Command peep displays a live RTSP or Tapo camera feed in a window.
 
 // Video is decoded by ffmpeg, which streams raw NV12 frames over a pipe;
 // no video is written to disk. Frames are held in a short jitter buffer
@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -42,11 +43,12 @@ const (
 
 type config struct {
 	camera string // the camera's name
+	proto  string // protoTapo, or empty for RTSP
 	host   string
 	user   string
 	pass   string
 	port   int
-	stream string // RTSP stream path, e.g. "live/ch0"
+	stream string // RTSP stream path, e.g. "live/ch0", or a key of tapoStreams
 
 	passChoice passChoice // what to do with pass in the keyring once opened
 	replaces   string     // the camera's previous name, when it was renamed
@@ -100,7 +102,7 @@ func parseArgs(args []string) (config, error) {
 	fs.BoolVar(&cfg.stats, "stats", false, "print playback statistics to stderr once a second")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "Usage: peep [flags] [camera]\n\n"+
-			"Displays a live RTSP camera feed; ESC or q quits. Space saves a\n"+
+			"Displays a live RTSP or Tapo camera feed; ESC or q quits. Space saves a\n"+
 			"screenshot to ~/Pictures and copies it to the clipboard. t turns\n"+
 			"object detection on or off, and n its notifications. These, the\n"+
 			"space kept for detection images and whether to save video clips\n"+
@@ -188,31 +190,42 @@ var quickProbe = []string{"-probesize", "32", "-analyzeduration", "0"}
 // which case ffmpeg can open the stream with quickProbe too. A quick probe
 // often lacks the average frame rate, but the scheduler measures it anyway.
 func probeStream(ctx context.Context, streamURL string) (info streamInfo, quick bool, err error) {
-	info, err = runProbe(ctx, streamURL, quickProbe)
+	info, err = runProbe(ctx, streamURL, rtspArgs(quickProbe...), nil)
 	if err == nil && info.pixFmt != "" && info.pixFmt != "unknown" {
 		return info, true, nil
 	}
 	if ctx.Err() != nil {
 		return info, false, err
 	}
-	info, err = runProbe(ctx, streamURL, []string{"-analyzeduration", "1000000"})
+	info, err = runProbe(ctx, streamURL, rtspArgs("-analyzeduration", "1000000"), nil)
 	return info, false, err
 }
 
-func runProbe(ctx context.Context, streamURL string, opts []string) (streamInfo, error) {
+// rtspArgs are the input options for reading RTSP, followed by more.
+func rtspArgs(more ...string) []string {
+	return append([]string{"-rtsp_transport", "tcp"}, more...)
+}
+
+// runProbe runs ffprobe on input, a URL or "pipe:0" to read stdin.
+func runProbe(ctx context.Context, input string, opts []string, stdin io.Reader) (streamInfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	args := []string{"-v", "error", "-rtsp_transport", "tcp"}
+	args := []string{"-v", "error"}
 	args = append(args, opts...)
 	args = append(args,
 		"-select_streams", "v:0",
 		"-show_entries", "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_space,color_range,pix_fmt",
 		"-of", "default=noprint_wrappers=1",
-		streamURL,
+		input,
 	)
-	out, err := exec.CommandContext(ctx, "ffprobe", args...).Output()
+	cmd := exec.CommandContext(ctx, "ffprobe", args...)
+	cmd.Stdin = stdin
+	out, err := cmd.Output()
 	if err != nil {
+		if feedErr := feedError(stdin); feedErr != nil {
+			return streamInfo{}, feedErr
+		}
 		if ctx.Err() != nil {
 			return streamInfo{}, fmt.Errorf("probing stream: %w", ctx.Err())
 		}
@@ -296,13 +309,32 @@ func run(cfg config) error {
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	streamURL := buildURL(cfg)
 	// Checking for VA-API takes a moment, so do it while probing.
 	vaapiCh := make(chan bool, 1)
 	go func() {
 		vaapiCh <- (cfg.hwaccel == "auto" || cfg.hwaccel == "vaapi") && vaapiAvailable(ctx)
 	}()
-	info, quick, err := probeStream(ctx, streamURL)
+	var (
+		info   streamInfo
+		source []string // ffmpeg's input options and input
+		feed   feedFunc // what ffmpeg reads on stdin, if anything
+		err    error
+	)
+	if cfg.proto == protoTapo {
+		tapo := newTapoSource(cfg)
+		info, err = tapo.probe(ctx)
+		source = append(slices.Clone(tapoInputArgs), "-i", "pipe:0")
+		feed = tapo.open
+	} else {
+		var quick bool
+		streamURL := buildURL(cfg)
+		info, quick, err = probeStream(ctx, streamURL)
+		source = rtspArgs("-analyzeduration", "0")
+		if quick {
+			source = rtspArgs(quickProbe...)
+		}
+		source = append(source, "-i", streamURL)
+	}
 	if err != nil {
 		return err
 	}
@@ -319,23 +351,15 @@ func run(cfg config) error {
 		// No -fflags nobuffer or -flags low_delay: the jitter buffer
 		// handles latency, and both can make the decoder lose frames on
 		// streams with B-frames.
-		"-rtsp_transport", "tcp",
 		// Frame threading holds back a frame per decoding thread, which
 		// adds more than half a second of latency on a many-core machine.
 		// Slice threading adds none.
 		"-thread_type", "slice",
-	}
-	if quick {
-		input = append(input, quickProbe...)
-	} else {
-		input = append(input, "-analyzeduration", "0")
-	}
-	input = append(input,
 		// Keep decoded frames at the coded resolution so they always match
 		// the dimensions ffprobe reported, even for rotated streams.
 		"-noautorotate",
-		"-i", streamURL,
-	)
+	}
+	input = append(input, source...)
 	var clips *clipRing
 	if cfg.clips {
 		if clips, err = newClipRing(info.codec); err != nil {
@@ -354,7 +378,7 @@ func run(cfg config) error {
 	// scale_vaapi does not convert full-range video to limited range, so
 	// such streams are decoded in software.
 	vaapiOK := <-vaapiCh && !info.fullRange
-	st, dec, err := startDecoding(ctx, input, decoders(cfg.hwaccel, geom, vaapiOK), geom.frameLen(), pool, ffmpegLog)
+	st, dec, err := startDecoding(ctx, input, feed, decoders(cfg.hwaccel, geom, vaapiOK), geom.frameLen(), pool, ffmpegLog)
 	if err != nil {
 		return err
 	}
@@ -391,7 +415,7 @@ func run(cfg config) error {
 		clips:      clips,
 		device:     cfg.device,
 		restart: func() (*streamer, error) {
-			return startCapture(ctx, input, dec, geom.frameLen(), pool, ffmpegLog)
+			return startCapture(ctx, input, feed, dec, geom.frameLen(), pool, ffmpegLog)
 		},
 		newSched: func(release func([]byte)) *scheduler {
 			return newScheduler(cfg.buffer, fps, pool-2, release)

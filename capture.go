@@ -180,9 +180,9 @@ func vaapiAvailable(ctx context.Context) bool {
 // frame, falling back to the next when ffmpeg fails before then, e.g. when
 // the GPU cannot decode the stream's codec. A decoder still connecting
 // after startupWait is kept.
-func startDecoding(ctx context.Context, input []string, decs []decoder, frameLen, poolSize int, logTo io.Writer) (*streamer, decoder, error) {
+func startDecoding(ctx context.Context, input []string, feed feedFunc, decs []decoder, frameLen, poolSize int, logTo io.Writer) (*streamer, decoder, error) {
 	for i, dec := range decs {
-		st, err := startCapture(ctx, input, dec, frameLen, poolSize, logTo)
+		st, err := startCapture(ctx, input, feed, dec, frameLen, poolSize, logTo)
 		if err != nil {
 			return nil, dec, err
 		}
@@ -240,11 +240,16 @@ func captureArgs(input []string, dec decoder, verbose bool) []string {
 	)
 }
 
+// feedFunc opens video for ffmpeg to read on its standard input. It must
+// not block; reading may. Reading ends when ctx is done.
+type feedFunc func(ctx context.Context) io.ReadCloser
+
 // startCapture spawns ffmpeg with input as its input arguments, decoding
 // with dec, and starts feeding frames of frameLen bytes into a capture with
-// a pool of poolSize buffers. When logTo is non-nil, ffmpeg's warnings are
-// also copied to it.
-func startCapture(ctx context.Context, input []string, dec decoder, frameLen, poolSize int, logTo io.Writer) (*streamer, error) {
+// a pool of poolSize buffers. feed, if not nil, opens what ffmpeg reads on
+// its standard input. When logTo is non-nil, ffmpeg's warnings are also
+// copied to it.
+func startCapture(ctx context.Context, input []string, feed feedFunc, dec decoder, frameLen, poolSize int, logTo io.Writer) (*streamer, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(ctx, "ffmpeg", captureArgs(input, dec, logTo != nil)...)
 
@@ -254,6 +259,11 @@ func startCapture(ctx context.Context, input []string, dec decoder, frameLen, po
 		return nil, fmt.Errorf("ffmpeg stdout: %w", err)
 	}
 	setPipeSize(frames, pipeSize)
+	var stdin io.ReadCloser
+	if feed != nil {
+		stdin = feed(ctx)
+		cmd.Stdin = stdin
+	}
 	cmd.Stdout = framesW
 	tail := &tailWriter{limit: stderrTail}
 	cmd.Stderr = tail
@@ -263,7 +273,7 @@ func startCapture(ctx context.Context, input []string, dec decoder, frameLen, po
 	err = cmd.Start()
 	framesW.Close()
 	if err != nil {
-		cancel()
+		cancel() // also closes stdin
 		frames.Close()
 		return nil, fmt.Errorf("starting ffmpeg: %w", err)
 	}
@@ -274,12 +284,20 @@ func startCapture(ctx context.Context, input []string, dec decoder, frameLen, po
 		defer close(s.done)
 		readErr := readFrames(ctx, frames, c)
 		frames.Close()
-		waitErr := cmd.Wait()
+		waitErr := cmd.Wait() // also waits for the copying of stdin to end
+		if stdin != nil {
+			stdin.Close()
+		}
 		if ctx.Err() != nil {
 			return // killed during shutdown; not an error
 		}
 		err := errors.New("video stream ended")
+		feedErr := feedError(stdin)
 		switch {
+		case feedErr != nil:
+			// ffmpeg only knows that its input ended.
+			c.setErr(fmt.Errorf("video stream ended: %w", feedErr))
+			return
 		case waitErr != nil:
 			err = fmt.Errorf("ffmpeg exited: %v", waitErr)
 		case readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF):

@@ -57,6 +57,68 @@ func TestCameraAddrRoundTrip(t *testing.T) {
 	}
 }
 
+func TestParseAddrTapo(t *testing.T) {
+	for _, c := range []savedCamera{
+		{Protocol: protoTapo, Host: "cam", Port: 8800},
+		{Protocol: protoTapo, Host: "cam", Port: 554},
+		{Protocol: protoTapo, Host: "fe80::1", Port: 8800},
+		{Host: "cam", Port: 8800},
+	} {
+		proto, host, port, err := parseAddr(c.addr())
+		if err != nil || proto != c.Protocol || host != c.Host || port != c.Port {
+			t.Errorf("parseAddr(%q) = %q, %q, %d, %v; want %+v", c.addr(), proto, host, port, err, c)
+		}
+	}
+	if proto, host, _, err := parseAddr(" TAPO://cam/ "); proto != protoTapo || host != "cam" || err != nil {
+		t.Errorf("got %q, %q, %v", proto, host, err)
+	}
+	if _, _, _, err := parseAddr("tapo://"); err == nil {
+		t.Error("tapo:// without a host was accepted")
+	}
+}
+
+func TestPickerWizardTapo(t *testing.T) {
+	m := newPicker(config{}, nil)
+	m.inputs[stepName].SetValue("yard")
+	m = press(m, "enter")
+	m.inputs[stepHost].SetValue("tapo://192.168.1.60")
+	m = press(m, "enter")
+	m.inputs[stepStream].SetValue("live/ch0")
+	if m = press(m, "enter"); m.step != stepStream || m.err == "" {
+		t.Fatalf("an unknown stream was accepted: step %d", m.step)
+	}
+	m.inputs[stepStream].SetValue("")
+	if m = press(m, "enter"); m.step != stepPass {
+		t.Fatalf("step %d after the stream; want the password", m.step)
+	}
+	if n, of := m.stepNumber(), m.numSteps(); n != 4 || of != 4 {
+		t.Errorf("step %d of %d; want 4 of 4", n, of)
+	}
+	if m = press(m, "esc"); m.step != stepStream {
+		t.Fatalf("esc went to step %d; want the stream", m.step)
+	}
+	m = press(m, "enter", "enter")
+	if m.step != stepPass || m.err == "" {
+		t.Fatal("an empty password was accepted")
+	}
+	m.inputs[stepPass].SetValue("secret")
+	m = press(m, "enter", "n")
+	if m.result == nil {
+		t.Fatalf("no result; error %q", m.err)
+	}
+	got := cameraFromConfig(*m.result)
+	want := savedCamera{Name: "yard", Protocol: protoTapo, Host: "192.168.1.60", Port: 8800, User: "admin", Stream: "hd"}
+	if !reflect.DeepEqual(got, want) || m.result.pass != "secret" {
+		t.Errorf("got %+v, password %q; want %+v", got, m.result.pass, want)
+	}
+	if l := got.label(); l != "tapo://192.168.1.60/hd" {
+		t.Errorf("label %q", l)
+	}
+	if back := got.config(config{}); back.proto != protoTapo {
+		t.Errorf("config lost the protocol: %+v", back)
+	}
+}
+
 func TestRememberCamera(t *testing.T) {
 	a := savedCamera{Name: "a", Host: "a", Port: 554, Stream: "x"}
 	b := savedCamera{Name: "b", Host: "b", Port: 554, Stream: "x"}

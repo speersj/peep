@@ -21,7 +21,7 @@ func TestCaptureFFmpeg(t *testing.T) {
 	input := []string{"-f", "lavfi", "-i", "color=white:size=318x180:rate=25:duration=0.4"}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	st, err := startCapture(ctx, input, decoders("none", geom, false)[0], geom.frameLen(), 4, nil)
+	st, err := startCapture(ctx, input, nil, decoders("none", geom, false)[0], geom.frameLen(), 4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func grabFrame(t *testing.T, input []string, dec decoder, g frameGeom) []byte {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	st, err := startCapture(ctx, input, dec, g.frameLen(), 2, nil)
+	st, err := startCapture(ctx, input, nil, dec, g.frameLen(), 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestStartDecodingFallsBack(t *testing.T) {
 	g := planGeom(320, 180, maxCaptureDim)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	st, dec, err := startDecoding(ctx, []string{"-i", clip}, decoders("vaapi", g, true), g.frameLen(), 4, nil)
+	st, dec, err := startDecoding(ctx, []string{"-i", clip}, nil, decoders("vaapi", g, true), g.frameLen(), 4, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

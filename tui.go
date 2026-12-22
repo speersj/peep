@@ -50,6 +50,12 @@ const (
 
 var stepLabels = [numSteps]string{"Camera name", "Host", "Stream", "Username", "Password"}
 
+// Placeholders for the stream step.
+const (
+	rtspStreamHint = "live/ch0"
+	tapoStreamHint = "hd or sd; empty for hd"
+)
+
 // pickerModel is the bubbletea model for choosing what to connect to.
 type pickerModel struct {
 	base   config
@@ -76,8 +82,8 @@ func newPicker(base config, cams []savedCamera) pickerModel {
 	m := pickerModel{base: base, cams: cams}
 	placeholders := [numSteps]string{
 		"e.g. frontdoor; used as `peep frontdoor`",
-		"camera.local or 192.168.1.50:8554 (port defaults to 554)",
-		"live/ch0",
+		"camera.local, 192.168.1.50:8554 or tapo://192.168.1.50",
+		rtspStreamHint,
 		"optional; leave empty for none",
 		"",
 	}
@@ -265,7 +271,9 @@ func (m pickerModel) wizardKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 		}
 		m.err = ""
 		next := m.step + 1
-		if next == stepPass && strings.TrimSpace(m.inputs[stepUser].Value()) == "" {
+		if next == stepUser && m.isTapo() {
+			next = stepPass // the username is always the same
+		} else if next == stepPass && strings.TrimSpace(m.inputs[stepUser].Value()) == "" {
 			next = numSteps // no username, so no password
 		}
 		if next == numSteps {
@@ -280,6 +288,9 @@ func (m pickerModel) wizardKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 		return m, m.focusStep(next), true
 	case "esc", "shift+tab":
 		m.err = ""
+		if m.step == stepPass && m.isTapo() {
+			return m, m.focusStep(stepStream), true
+		}
 		if m.step > stepName {
 			return m, m.focusStep(m.step - 1), true
 		}
@@ -296,8 +307,20 @@ func (m pickerModel) wizardKey(key tea.KeyPressMsg) (tea.Model, tea.Cmd, bool) {
 func (m *pickerModel) focusStep(step int) tea.Cmd {
 	m.inputs[m.step].Blur()
 	m.step = step
+	if step == stepStream {
+		m.inputs[step].Placeholder = rtspStreamHint
+		if m.isTapo() {
+			m.inputs[step].Placeholder = tapoStreamHint
+		}
+	}
 	m.inputs[step].CursorEnd()
 	return m.inputs[step].Focus()
+}
+
+// isTapo reports whether the wizard's host is a Tapo camera's.
+func (m pickerModel) isTapo() bool {
+	proto, _, _, _ := parseAddr(m.inputs[stepHost].Value())
+	return proto == protoTapo
 }
 
 func (m pickerModel) validateStep() error {
@@ -306,9 +329,17 @@ func (m pickerModel) validateStep() error {
 	case stepName:
 		return validCameraName(v, m.cams, m.editing)
 	case stepHost:
-		_, _, err := parseHost(v)
+		_, _, _, err := parseAddr(v)
 		return err
+	case stepPass:
+		if m.isTapo() && m.inputs[stepPass].Value() == "" {
+			return errors.New("the password of your Tapo account is required")
+		}
 	case stepStream:
+		if m.isTapo() {
+			_, err := parseTapoStream(v)
+			return err
+		}
 		if v == "" {
 			return errors.New("stream is required, e.g. live/ch0")
 		}
@@ -319,7 +350,7 @@ func (m pickerModel) validateStep() error {
 func (m pickerModel) wizardConfig() (config, error) {
 	cfg := m.base
 	var err error
-	cfg.host, cfg.port, err = parseHost(m.inputs[stepHost].Value())
+	cfg.proto, cfg.host, cfg.port, err = parseAddr(m.inputs[stepHost].Value())
 	if err != nil {
 		return cfg, err
 	}
@@ -327,6 +358,12 @@ func (m pickerModel) wizardConfig() (config, error) {
 	cfg.stream = strings.TrimSpace(m.inputs[stepStream].Value())
 	cfg.user = strings.TrimSpace(m.inputs[stepUser].Value())
 	cfg.pass = ""
+	if cfg.proto == protoTapo {
+		cfg.user = tapoUser
+		if cfg.stream, err = parseTapoStream(cfg.stream); err != nil {
+			return cfg, err
+		}
+	}
 	if cfg.user != "" {
 		cfg.pass = m.inputs[stepPass].Value()
 	}
@@ -362,7 +399,7 @@ func (m pickerModel) finish(cfg config) (tea.Model, tea.Cmd) {
 
 func (m pickerModel) View() tea.View {
 	var b strings.Builder
-	b.WriteString(titleStyle.Render("peep") + dimStyle.Render(" · RTSP viewer") + "\n\n")
+	b.WriteString(titleStyle.Render("peep") + dimStyle.Render(" · camera viewer") + "\n\n")
 	switch m.screen {
 	case screenList:
 		b.WriteString(labelStyle.Render("Choose a camera") + "\n\n")
@@ -392,10 +429,15 @@ func (m pickerModel) View() tea.View {
 		if m.editing != "" {
 			title = "Edit " + m.editing
 		}
-		b.WriteString(labelStyle.Render(title) + dimStyle.Render(fmt.Sprintf("  step %d of %d", m.step+1, m.numSteps())) + "\n\n")
+		b.WriteString(labelStyle.Render(title) + dimStyle.Render(fmt.Sprintf("  step %d of %d", m.stepNumber(), m.numSteps())) + "\n\n")
 		for i := 0; i < m.step; i++ {
+			if i == stepUser && m.isTapo() {
+				continue
+			}
 			v := strings.TrimSpace(m.inputs[i].Value())
 			switch {
+			case i == stepStream && v == "":
+				v = "hd" // only Tapo cameras have a default
 			case i == stepPass:
 				v = strings.Repeat("*", len(m.inputs[i].Value()))
 			case v == "":
@@ -403,7 +445,7 @@ func (m pickerModel) View() tea.View {
 			}
 			b.WriteString(doneStyle.Render(fmt.Sprintf("  %s: %s", stepLabels[i], v)) + "\n")
 		}
-		b.WriteString(labelStyle.Render(stepLabels[m.step]) + "\n" + m.inputs[m.step].View() + "\n")
+		b.WriteString(labelStyle.Render(m.stepLabel()) + "\n" + m.inputs[m.step].View() + "\n")
 		b.WriteString("\n" + dimStyle.Render("enter next · esc back · ctrl+c quit"))
 	case screenPassword:
 		b.WriteString(labelStyle.Render("Password for "+m.picked.Name) + dimStyle.Render("  "+m.picked.label()) + "\n")
@@ -427,9 +469,25 @@ func (m pickerModel) View() tea.View {
 	return tea.NewView(b.String())
 }
 
+// stepNumber is the current step's position among those that apply.
+func (m pickerModel) stepNumber() int {
+	if m.step == stepPass && m.isTapo() {
+		return m.step
+	}
+	return m.step + 1
+}
+
+// stepLabel is the title of the current step.
+func (m pickerModel) stepLabel() string {
+	if m.step == stepPass && m.isTapo() {
+		return "Tapo account password"
+	}
+	return stepLabels[m.step]
+}
+
 // numSteps is how many wizard steps apply given the username so far.
 func (m pickerModel) numSteps() int {
-	if strings.TrimSpace(m.inputs[stepUser].Value()) == "" {
+	if m.isTapo() || strings.TrimSpace(m.inputs[stepUser].Value()) == "" {
 		return numSteps - 1
 	}
 	return numSteps
