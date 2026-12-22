@@ -111,12 +111,32 @@ func (s *scheduler) add(f *frame) {
 	}
 
 	if len(s.pending) >= s.maxPending {
-		s.release(s.pending[0].buf)
-		s.pending[0] = nil
-		s.pending = s.pending[1:]
-		s.dropped++
+		s.dropOldest(f)
 	}
 	s.pending = append(s.pending, f)
+}
+
+// dropOldest drops the oldest queued frame to make room for f, moving the
+// frames after it up to take its place. Otherwise, after a burst, frames
+// could be due so far ahead that each is dropped before it is shown.
+func (s *scheduler) dropOldest(f *frame) {
+	oldest := s.pending[0]
+	s.pending[0] = nil
+	s.pending = s.pending[1:]
+	s.dropped++
+
+	next := f
+	if len(s.pending) > 0 {
+		next = s.pending[0]
+	}
+	shift := next.due.Sub(oldest.due)
+	for _, p := range s.pending {
+		p.due = p.due.Add(-shift)
+	}
+	f.due = f.due.Add(-shift)
+	s.lastDue = f.due
+	s.slack = f.due.Sub(f.arrival).Seconds() // the average is of the old times
+	s.release(oldest.buf)
 }
 
 // newest returns the most recently received frame that is still queued, or

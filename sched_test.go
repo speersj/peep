@@ -214,3 +214,25 @@ func TestSchedulerNewest(t *testing.T) {
 		t.Errorf("shown %v; want [0 1]", h.shown)
 	}
 }
+
+// A burst that fills the queue pushes due times further ahead than the queue
+// can hold. Frames must move up as older ones are dropped, or each would be
+// dropped in turn before it is due and nothing would be shown.
+func TestSchedulerShowsFramesAfterBurstFillsQueue(t *testing.T) {
+	const interval = time.Second / 15
+	h := newHarness(t, 250*time.Millisecond, 15, 8)
+	// As when ffmpeg first delivers what it read to analyze. More than this
+	// would be over maxBacklog, and skipped.
+	for range 15 {
+		h.arrive(epoch)
+	}
+	for i := range 45 { // 3s
+		h.arrive(epoch.Add(time.Duration(i+1) * interval))
+	}
+	if n := len(h.shown); n < 40 {
+		t.Errorf("%d frames shown in 3s after a burst; want at least 40", n)
+	}
+	if lat := h.s.lastDue.Sub(h.now); lat > 450*time.Millisecond {
+		t.Errorf("still %v behind 3s after a burst", lat)
+	}
+}
