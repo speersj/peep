@@ -62,8 +62,11 @@ cd peep
 go build
 ```
 
-This produces a `./peep` binary. To install it into `$(go env GOPATH)/bin`
-instead, run:
+This produces a `./peep` binary. To build it and copy it to `~/.local/bin`,
+run `make install`, or choose another folder with
+`make install BINDIR=/some/folder`.
+
+To install it into `$(go env GOPATH)/bin` without cloning, run:
 
 ```sh
 go install github.com/speersj/peep@latest
