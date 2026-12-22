@@ -26,10 +26,14 @@ const (
 	notifySummaryEnv  = "PEEP_NOTIFY_SUMMARY"
 	notifyBodyEnv     = "PEEP_NOTIFY_BODY"
 	notifyCategoryEnv = "PEEP_NOTIFY_CATEGORY"
+	notifyThumbEnv    = "PEEP_NOTIFY_THUMB"
+	notifyClipEnv     = "PEEP_NOTIFY_CLIP"
 
 	// notifyWait is how long a notifier waits for its notification to be
 	// clicked before giving up.
 	notifyWait = time.Hour
+	// clipWait is how long "Play clip" waits for a clip still being saved.
+	clipWait = 30 * time.Second
 )
 
 // notifyImage shows a desktop notification about the image at n.image,
@@ -47,6 +51,8 @@ func notifyImage(n notification) error {
 		notifySummaryEnv+"="+n.summary,
 		notifyBodyEnv+"="+n.body,
 		notifyCategoryEnv+"="+n.category,
+		notifyThumbEnv+"="+n.thumb,
+		notifyClipEnv+"="+n.clip,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true} // survive the terminal closing
 	// Relay its errors through a pipe rather than handing it peep's stderr,
@@ -74,6 +80,8 @@ func runNotifierIfRequested() {
 		summary:  os.Getenv(notifySummaryEnv),
 		body:     os.Getenv(notifyBodyEnv),
 		category: os.Getenv(notifyCategoryEnv),
+		thumb:    os.Getenv(notifyThumbEnv),
+		clip:     os.Getenv(notifyClipEnv),
 	}
 	if n.image == "" {
 		return
@@ -111,9 +119,16 @@ func runNotifier(n notification) error {
 	var actions []string
 	if clickable {
 		actions = []string{"default", "Open"}
+		if n.clip != "" {
+			actions = append(actions, "clip", "Play clip")
+		}
+	}
+	thumb := n.thumb
+	if thumb == "" {
+		thumb = n.image
 	}
 	hints := map[string]dbus.Variant{
-		"image-path": dbus.MakeVariant("file://" + n.image), // thumbnail, where supported
+		"image-path": dbus.MakeVariant("file://" + thumb), // where supported
 	}
 	if n.category != "" {
 		hints["category"] = dbus.MakeVariant(n.category)
@@ -141,12 +156,28 @@ func runNotifier(n notification) error {
 			case notifyIface + ".ActivationToken":
 				token, _ = sig.Body[1].(string)
 			case notifyIface + ".ActionInvoked":
+				if action, _ := sig.Body[1].(string); action == "clip" {
+					return openWhenSaved(n.clip, token)
+				}
 				return openFile(n.image, token)
 			case notifyIface + ".NotificationClosed":
 				return nil
 			}
 		case <-timeout:
 			return nil
+		}
+	}
+}
+
+// openWhenSaved opens path once it exists, waiting up to clipWait for it
+// to be written.
+func openWhenSaved(path, activationToken string) error {
+	for deadline := time.Now().Add(clipWait); ; time.Sleep(250 * time.Millisecond) {
+		if _, err := os.Stat(path); err == nil {
+			return openFile(path, activationToken)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("%s was not saved", path)
 		}
 	}
 }

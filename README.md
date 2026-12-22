@@ -26,6 +26,9 @@ To run:
     GNOME, KDE, …) and **xdg-open** (from xdg-utils), to be told about
     screenshots and open them with a click. This is Linux and BSD only.
   - **ONNX Runtime** 1.23 or newer (`libonnxruntime.so`), for [detection](#detection).
+  - **OpenVINO** with its GPU plugin, and Intel's compute runtime, to run
+    detection on an Intel GPU, including integrated ones, instead of the CPU
+    (Linux only). See [the model](#the-model).
   - A VA-API driver for hardware decoding, such as `intel-media-driver` for
     Intel GPUs (Broadwell and newer), `libva-mesa-driver` for AMD, or
     `libva-nvidia-driver` for NVIDIA. Without one, ffmpeg decodes on the CPU.
@@ -34,6 +37,8 @@ On Arch Linux:
 
 ```sh
 sudo pacman -S go ffmpeg sdl3 wl-clipboard onnxruntime-cpu intel-media-driver
+# optional, for detection on an Intel GPU:
+sudo pacman -S openvino openvino-intel-gpu-plugin intel-compute-runtime
 ```
 
 On Debian or Ubuntu, `libsdl3-0` is only in recent releases:
@@ -123,6 +128,9 @@ shows which decoder is in use.
 | space          | save a screenshot, copy it to the clipboard and notify    |
 | t              | turn detection on or off (saved)                          |
 | n              | turn detection notifications off or on (saved)            |
+| r              | draw the [area detection looks at](#detection-area)       |
+| a              | draw [alert zones](#alert-zones)                          |
+| / or ? (hold)  | show these keys over the video until you let go           |
 
 If the connection drops, or the camera stops sending video for 10 seconds
 without closing it, peep keeps the last frame up with "reconnecting..." in
@@ -155,18 +163,22 @@ camera and is remembered.
 
 With detection on, peep looks for people, vehicles (bicycles, cars, motorcycles,
 buses and trucks) and animals (birds, cats, dogs, horses, sheep, cows and
-bears) about four times a second. It outlines each one in the video with its
+bears) up to four times a second. It outlines each one in the video with its
 label and confidence. Objects need a confidence of at least 50%, and birds at
 least 60%. Other objects, such as furniture, are ignored.
 
 When something appears, peep shows a notification such as "Person detected",
-naming the camera, the time and the confidence. The notification has a
-thumbnail, and clicking it opens the full frame with the detections outlined.
-The frames are saved in `~/.cache/peep/detections`. While peep runs, it
-checks that folder at startup and every 10 minutes. It deletes frames older
-than a week, and if the folder still holds more than 1 GB, it deletes the
-oldest 10% of frames until it is under that limit, which can be changed in
-the [settings file](#settings).
+naming the camera, the time and the confidence. Things that appear together,
+such as a cyclist and their bicycle, share one notification. The
+notification's thumbnail is cropped around them, so a distant person is
+still visible, and clicking it opens the full frame with every detection
+outlined and labelled. With [`save_clips`](#settings) on, it also has a
+"Play clip" button. The frames (and clips) are saved in
+`~/.cache/peep/detections`. While peep runs, it checks that folder at
+startup and every 10 minutes. It deletes files older than a week, and if
+the folder still holds more than 1 GB, it deletes the oldest 10% of files
+until it is under that limit, which can be changed in the
+[settings file](#settings).
 
 Press `n` in the video window to stop the notifications while still saving
 the frames, and again to bring them back. This is remembered for every
@@ -177,22 +189,78 @@ Screenshot notifications are not affected.
 To avoid repeated or false alerts:
 
 - an object must be seen in two analyses in a row before it is announced;
-- an object that stays in view, such as a parked car, is announced once;
-- a class is announced again only after it has been gone for 30 seconds;
-- something that reappears exactly where one was seen before is not announced
+- each object is followed as it moves, and announced once, however long it
+  stays and even if its label changes (a pickup taken for a car, then a
+  truck);
+- an object lost from view for less than 10 seconds, for example behind a
+  parked car, is the same object when it is found again. A second person
+  arriving while the first is still there is announced;
+- something that appears exactly where one was seen before is not announced
   again. This covers a garden lamp mistaken for a bird, or a parked car that
   flickers in and out of detection at night. Its box is still drawn. A place
   is forgotten after an hour with nothing seen there.
 
-Detection uses D-FINE-S (Apache-2.0), a model pretrained on the Objects365
-dataset and then trained on COCO. It runs on the CPU through ONNX Runtime,
-takes about a third of a second per frame and uses under one core, and never
-holds up playback. The model (42 MB) is downloaded from Hugging Face's
-onnx-community export the first time you use detection, checked against a
-fixed SHA-256, and kept in `~/.cache/peep/models`.
+### Detection area
 
-Small or distant objects and night-time infrared footage are detected less
-reliably.
+Press `r` in the video window and drag a rectangle to have detection look
+only at that part of the frame, for example the street and the yard rather
+than the porch. Enter saves it, backspace goes back to the whole frame and
+esc leaves it as it was. It is saved with the camera.
+
+So that small, distant objects keep enough detail, a large area is analyzed
+in tiles, each shrunk at most to half size, that overlap a little, plus a
+smaller overview of the whole area, which finds objects too big for one tile.
+The tiles are shown while you draw. A smaller area is quicker to analyze; see
+[the model](#the-model) for timings.
+
+Frames in which nothing moves in the area are not analyzed, so detection
+uses next to no CPU while the scene is still. A frame is still analyzed every
+5 seconds, and every frame is while something is in view. `-stats` shows how
+long an analysis takes and how many frames were analyzed and skipped.
+
+### Alert zones
+
+Press `a` in the video window to draw alert zones, such as the path to your
+door. Click to place each corner, and press enter to close the zone. Draw as
+many as you like, then press enter again to save them. Backspace removes the
+last corner, or the last zone, `c` clears them all, and esc leaves them as
+they were.
+
+With zones drawn, everything detected is still saved and printed in the
+terminal, but notifications are only shown for objects whose feet (the
+bottom middle of their box) are in a zone. That includes someone who
+walks into one, from the road up the path, say. Zones are named "zone 1",
+"zone 2", and so on, and the name is shown in the notification. They are
+saved with the camera in [`cameras.json`](#saved-cameras-and-passwords),
+where you can rename them. Delete them all to be notified about everything
+again.
+
+### The model
+
+Detection uses D-FINE-S (Apache-2.0), a model pretrained on the Objects365
+dataset and then trained on COCO. The model (42 MB) is downloaded from
+Hugging Face's onnx-community export the first time you use detection,
+checked against a fixed SHA-256, and kept in `~/.cache/peep/models`.
+Detection never holds up playback.
+
+With OpenVINO and its GPU plugin installed (see
+[Requirements](#requirements)), the model runs on an Intel GPU, which leaves
+the CPU nearly idle. Otherwise it runs on the CPU through ONNX Runtime, with
+each tile on its own core, up to four at once. The
+[`detect_device`](#settings) setting chooses, and "Detection on" in the
+video window and `-stats` say which is in use. On an Intel Core i5-12600K
+with UHD 770 graphics, analyzing a 2560×1440 camera took:
+
+| Area                          | GPU               | CPU                 |
+| ----------------------------- | ----------------- | ------------------- |
+| whole frame (2 tiles + overview) | 0.6 s, 0.1 cores | 0.38 s, 2.5 cores |
+| a strip across half the frame | 0.36 s, 0.1 cores | 0.21 s, 2.5 cores   |
+
+The GPU compiles the model for each tile size the first time it is used,
+which takes a few seconds; the result is cached in `~/.cache/peep/openvino`.
+
+Very small or distant objects and night-time infrared footage are detected
+less reliably.
 
 ## Settings
 
@@ -204,6 +272,8 @@ time it runs. You can edit it with any text editor:
 {
   "detect": false,
   "quiet": false,
+  "save_clips": false,
+  "detect_device": "auto",
   "max_detection_storage": "1 GB"
 }
 ```
@@ -212,11 +282,23 @@ time it runs. You can edit it with any text editor:
 | ----------------------- | -------- | -------------------------------------------------------------------- |
 | `detect`                | `false`  | [Detection](#detection) on; `t` in the video window changes it.      |
 | `quiet`                 | `false`  | No notifications for detections; `n` in the video window changes it. |
+| `save_clips`            | `false`  | Save a video from about 6 seconds before to 8 seconds after each detection. |
+| `detect_device`         | `"auto"` | What detection runs on: `"gpu"`, `"cpu"`, or `"auto"` for the GPU when it can be used. |
 | `max_detection_storage` | `"1 GB"` | Space kept for saved detection frames.                               |
 
 Sizes can be in KB, MB, GB or TB (powers of 1024), and decimals such as
 `"1.5 GB"` work. A new storage limit applies at peep's next check of the
-folder, without restarting. `detect` and `quiet` are read when peep starts.
+folder, without restarting. `detect`, `quiet`, `save_clips` and
+`detect_device` are read when peep starts.
+
+With `save_clips` on, ffmpeg also copies the camera's video, without
+decoding it, into a ring of 2-second files in memory (`$XDG_RUNTIME_DIR`),
+about 24 seconds long, which are deleted when peep quits. When something is
+detected, peep waits 8 seconds, then joins the files around it into an MP4
+beside the saved frame. The video is copied as the camera sends it, so clips
+take little CPU, but they start and end on the camera's keyframes and can
+be a little longer than asked. They have no sound. A clip still waiting for
+its 8 seconds is lost if peep quits.
 Pressing `t` or `n` rewrites the file. If the file can't be read, peep uses
 the defaults and says why in the terminal.
 
@@ -245,6 +327,10 @@ without asking.
 - **Renaming a camera** keeps its saved password. Changing its host, port,
   username or stream path removes the saved password.
 
+The [detection area](#detection-area) and [alert zones](#alert-zones) are
+also kept in `cameras.json`, under the camera's `detection` key, as
+fractions of the frame's width and height.
+
 ## Development
 
 ```sh
@@ -257,6 +343,23 @@ an expected class. It needs ONNX Runtime and ffmpeg:
 
 ```sh
 PEEP_DETECT_TEST=frame.png PEEP_DETECT_EXPECT=truck go test -run TestDetectorOnFrame -v .
+```
+
+`TestDetectDir` runs it on every image in a folder and prints what it finds
+in each and how long it took, to compare changes to detection.
+`PEEP_DETECT_REGION` sets a detection area for both, as fractions left,
+top, right, bottom:
+
+```sh
+PEEP_DETECT_DIR=~/Pictures PEEP_DETECT_REGION=0,0.1,1,0.6 go test -run TestDetectDir -v .
+```
+
+Both run on the CPU unless `PEEP_DETECT_DEVICE` is `gpu` or `auto`.
+`TestOpenVINO` compares OpenVINO's results on each device with ONNX
+Runtime's, and times them:
+
+```sh
+PEEP_DETECT_TEST=frame.png go test -run TestOpenVINO -v .
 ```
 
 `TestRenderMatchesSource` checks SDL's colour conversion and the screenshot

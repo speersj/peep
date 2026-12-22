@@ -5,7 +5,9 @@
 // and shown on their own timestamps, then converted to RGB on the GPU.
 // Press ESC or q in the window to quit, space to save a screenshot to
 // ~/Pictures and copy it to the clipboard, t to turn object detection
-// on or off, and n to turn its notifications off or on.
+// on or off, n to turn its notifications off or on, r to draw the area
+// detection looks at, and a to draw zones that notifications are limited
+// to.
 package main
 
 import (
@@ -52,8 +54,10 @@ type config struct {
 	buffer  time.Duration
 	hwaccel string
 	stats   bool
-	detect  bool // object detection on, from the settings
-	quiet   bool // no notifications for detections, from the settings
+	detect  bool   // object detection on, from the settings
+	quiet   bool   // no notifications for detections, from the settings
+	clips   bool   // save a video around each detection, from the settings
+	device  string // what detection runs on, from the settings
 }
 
 // SDL, and the OpenGL context it renders with, must stay on one OS thread,
@@ -73,7 +77,7 @@ func main() {
 	// Before pickCamera, which may save the cameras without the detection
 	// settings they used to hold.
 	st := currentSettings()
-	cfg.detect, cfg.quiet = st.Detect, st.Quiet
+	cfg.detect, cfg.quiet, cfg.clips, cfg.device = st.Detect, st.Quiet, st.SaveClips, st.detectDevice()
 	cfg, err = pickCamera(cfg)
 	if errors.Is(err, errCanceled) {
 		return
@@ -98,8 +102,11 @@ func parseArgs(args []string) (config, error) {
 		fmt.Fprintf(fs.Output(), "Usage: peep [flags] [camera]\n\n"+
 			"Displays a live RTSP camera feed; ESC or q quits. Space saves a\n"+
 			"screenshot to ~/Pictures and copies it to the clipboard. t turns\n"+
-			"object detection on or off, and n its notifications. These and\n"+
-			"the space kept for detection images are set in settings.json.\n\n"+
+			"object detection on or off, and n its notifications. These, the\n"+
+			"space kept for detection images and whether to save video clips\n"+
+			"of detections are set in settings.json. r draws the area\n"+
+			"detection looks at, and a draws zones that notifications are\n"+
+			"limited to.\n\n"+
 			"With a camera name, peep connects to that saved camera, asking\n"+
 			"for its password unless one is saved; an unknown name starts a\n"+
 			"wizard to add it. Without one, it lists the saved cameras.\n\n")
@@ -164,6 +171,7 @@ type streamInfo struct {
 	colorSpace    string
 	fullRange     bool   // full ("pc"/JPEG) rather than limited colour range
 	pixFmt        string // decoded pixel format, e.g. yuv420p
+	codec         string // e.g. h264 or hevc
 }
 
 // quickProbe makes ffprobe and ffmpeg read only the stream's description
@@ -199,7 +207,7 @@ func runProbe(ctx context.Context, streamURL string, opts []string) (streamInfo,
 	args = append(args, opts...)
 	args = append(args,
 		"-select_streams", "v:0",
-		"-show_entries", "stream=width,height,avg_frame_rate,r_frame_rate,color_space,color_range,pix_fmt",
+		"-show_entries", "stream=codec_name,width,height,avg_frame_rate,r_frame_rate,color_space,color_range,pix_fmt",
 		"-of", "default=noprint_wrappers=1",
 		streamURL,
 	)
@@ -243,6 +251,8 @@ func parseProbe(out string) (streamInfo, error) {
 			info.colorSpace = val
 		case "color_range":
 			info.fullRange = info.fullRange || val == "pc"
+		case "codec_name":
+			info.codec = val
 		case "pix_fmt":
 			info.pixFmt = val
 			info.fullRange = info.fullRange || strings.HasPrefix(val, "yuvj")
@@ -326,6 +336,17 @@ func run(cfg config) error {
 		"-noautorotate",
 		"-i", streamURL,
 	)
+	var clips *clipRing
+	if cfg.clips {
+		if clips, err = newClipRing(info.codec); err != nil {
+			fmt.Fprintf(os.Stderr, "peep: not saving clips: %v\n", err)
+		} else {
+			defer clips.remove()
+			// The ring is a second output, before the one captureArgs
+			// adds for the decoded frames.
+			input = append(input, clips.outputArgs()...)
+		}
+	}
 	var ffmpegLog io.Writer
 	if cfg.stats {
 		ffmpegLog = os.Stderr
@@ -366,6 +387,9 @@ func run(cfg config) error {
 		camera:     cfg.camera,
 		quiet:      cfg.quiet,
 		matrix:     streamMatrix(info.colorSpace),
+		detection:  cameraDetectionFor(cfg.camera),
+		clips:      clips,
+		device:     cfg.device,
 		restart: func() (*streamer, error) {
 			return startCapture(ctx, input, dec, geom.frameLen(), pool, ffmpegLog)
 		},

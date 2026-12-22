@@ -68,12 +68,21 @@ type player struct {
 	camera     string    // saved camera name, for naming detections
 	quiet      bool      // detections are saved without notifications
 	matrix     yuvMatrix
+	detection  cameraDetection // where detection looks, saved with the camera
+	clips      *clipRing       // recent video, to save clips of detections from; nil if off
+	device     string          // what detection runs on: auto, cpu or gpu
+
+	editing  editMode // what the mouse is drawing, if anything
+	region   regionEditor
+	zoneEdit zoneEditor
 
 	detLoading chan detectorResult // a detector being started, or nil
 	detToggled bool                // detLoading was started by the t key
 
 	toast      string // brief message shown over the video
 	toastUntil time.Time
+
+	helpKey sdl.Scancode // the help key being held, or SCANCODE_UNKNOWN
 
 	// restart starts ffmpeg again after the stream is lost, and newSched
 	// makes a scheduler for its frames. restart is nil in tests.
@@ -97,6 +106,8 @@ type player struct {
 	statsRecv  uint64
 	loops      uint64
 	statsLoops uint64
+
+	statsAnalyzed, statsSkipped int64 // detector counts at statsAt
 }
 
 // newRenderer creates the renderer for a window and the textures for
@@ -242,6 +253,9 @@ func (p *player) checkStream(now time.Time) error {
 func (p *player) handleEvents() (bool, error) {
 	var ev sdl.Event
 	for sdl.PollEvent(&ev) {
+		if p.helpKeyEvent(&ev) || p.editEvent(&ev) {
+			continue
+		}
 		switch ev.Type {
 		case sdl.EVENT_QUIT, sdl.EVENT_WINDOW_CLOSE_REQUESTED:
 			return true, nil
@@ -261,6 +275,10 @@ func (p *player) handleEvents() (bool, error) {
 				p.toggleDetection()
 			case sdl.K_N:
 				p.toggleQuiet()
+			case sdl.K_R:
+				p.startRegionEdit()
+			case sdl.K_A:
+				p.startZoneEdit()
 			}
 		}
 	}
@@ -343,17 +361,26 @@ func (p *player) draw() error {
 		if err := r.RenderTexture(p.rgb, nil, nil); err != nil {
 			return fmt.Errorf("drawing frame: %w", err)
 		}
-		if p.det != nil {
+		if p.det != nil && p.editing == editNone {
+			p.drawZones()
 			p.drawDetections(p.det.current(time.Now()))
 		}
 	}
-	if p.attempts > 0 {
+	switch {
+	case p.editing == editRegion:
+		p.drawRegionEdit()
+	case p.editing == editZones:
+		p.drawZoneEdit()
+	case p.attempts > 0:
 		p.drawBadge("reconnecting...", false)
-	} else {
+	default:
 		p.drawToast(time.Now())
 	}
 	if p.quiet {
 		p.drawBadge("notifications off", true)
+	}
+	if p.helpKey != sdl.SCANCODE_UNKNOWN {
+		p.drawHelp()
 	}
 	return r.Present()
 }
@@ -390,9 +417,10 @@ func (p *player) toggleDetection() {
 func (p *player) startDetector(toggled bool) {
 	ch := make(chan detectorResult, 1)
 	p.detLoading, p.detToggled = ch, toggled
-	camera, geom, matrix := p.camera, p.geom, p.matrix
+	camera, geom, matrix, device := p.camera, p.geom, p.matrix, p.device
+	region := regionRect(p.detection.Region, geom)
 	go func() {
-		det, err := newDetector(camera, geom, matrix)
+		det, err := newDetector(camera, geom, matrix, region, device)
 		ch <- detectorResult{det, err}
 	}()
 }
@@ -412,8 +440,10 @@ func (p *player) pollDetector(now time.Time) {
 		}
 		p.det = res.det
 		p.det.quiet.Store(p.quiet)
+		p.det.setZones(zonePolys(p.detection.Zones, p.geom))
+		p.det.clips = p.clips
 		if p.detToggled {
-			p.showToast("Detection on", now)
+			p.showToast("Detection on ("+p.det.device()+")", now)
 			p.saveDetect(true)
 		}
 	default:
@@ -580,7 +610,10 @@ func (p *player) printStats(now time.Time) {
 	s := p.sched
 	detect := ""
 	if p.det != nil {
-		detect = fmt.Sprintf(", detect %.0fms", float64(p.det.lastDuration())/float64(time.Millisecond))
+		analyzed, skipped := p.det.counts()
+		da, ds := analyzed-p.statsAnalyzed, skipped-p.statsSkipped
+		p.statsAnalyzed, p.statsSkipped = analyzed, skipped
+		detect = fmt.Sprintf(", detect %.0fms on %s, %d analyzed, %d still", float64(p.det.lastDuration())/float64(time.Millisecond), p.det.device(), da, ds)
 	}
 	fmt.Fprintf(os.Stderr, "recv %.1f fps, shown %.1f fps, cadence %.2f fps, queued %d, late %d, dropped %d, skips %d, latency %.0fms, loop %.0f/s%s\n",
 		float64(recv-p.statsRecv)/elapsed, float64(s.shown-p.statsShown)/elapsed, float64(time.Second)/float64(s.interval),

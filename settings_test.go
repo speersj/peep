@@ -41,7 +41,7 @@ func TestLoadSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaults not written: %v", err)
 	}
-	want := "{\n  \"detect\": false,\n  \"quiet\": false,\n  \"max_detection_storage\": \"1 GB\"\n}\n"
+	want := "{\n  \"detect\": false,\n  \"quiet\": false,\n  \"save_clips\": false,\n  \"detect_device\": \"auto\",\n  \"max_detection_storage\": \"1 GB\"\n}\n"
 	if string(b) != want {
 		t.Errorf("written file = %q; want %q", b, want)
 	}
@@ -51,7 +51,7 @@ func TestLoadSettings(t *testing.T) {
 		t.Errorf("edited file: %+v, %v", s, err)
 	}
 	os.WriteFile(path, []byte(`{"detect": false, "quiet": true}`), 0o600)
-	if s, err := loadSettings(path); err != nil || s != (settings{Quiet: true, MaxDetectionStorage: "1 GB"}) {
+	if s, err := loadSettings(path); err != nil || s != (settings{Quiet: true, MaxDetectionStorage: "1 GB", DetectDevice: "auto"}) {
 		t.Errorf("storage left out: %+v, %v; want the default storage", s, err)
 	}
 	os.WriteFile(path, []byte(`{oops`), 0o600)
@@ -104,5 +104,13 @@ func TestSettingsFromCameras(t *testing.T) {
 	}
 	if s, err := loadSettings(path); err != nil || !s.Detect || !s.Quiet {
 		t.Fatalf("after saving cameras: %+v, %v; want the settings kept", s, err)
+	}
+}
+
+func TestDetectDevice(t *testing.T) {
+	for in, want := range map[string]string{"": "auto", "GPU": "gpu", " cpu ": "cpu", "auto": "auto", "npu": "auto"} {
+		if got := (settings{DetectDevice: in}).detectDevice(); got != want {
+			t.Errorf("detectDevice(%q) = %q; want %q", in, got, want)
+		}
 	}
 }

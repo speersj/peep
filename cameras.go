@@ -71,11 +71,25 @@ type savedCamera struct {
 	RememberPassword bool      `json:"remember_password,omitempty"`
 	LastUsed         time.Time `json:"last_used"`
 
+	Detection cameraDetection `json:"detection,omitzero"`
+
 	// Detection used to be set per camera. These are read only to move
 	// the settings to settings.json, and are not saved again.
 	OldDetect bool   `json:"detect,omitempty"`
 	OldQuiet  bool   `json:"quiet,omitempty"`
 	OldModel  string `json:"model,omitempty"` // briefly, a choice of detection model
+}
+
+// cameraDetection is where detection looks for objects on one camera's
+// video. It is set in the video window.
+type cameraDetection struct {
+	// Region is the part of the frame analyzed, as fractions of the
+	// frame's width and height: left, top, right and bottom. Nil means the
+	// whole frame.
+	Region *[4]float64 `json:"region,omitempty"`
+	// Zones are where objects are worth a notification. With none,
+	// every object is.
+	Zones []alertZone `json:"zones,omitempty"`
 }
 
 // is reports whether the camera is called name, ignoring case.
@@ -279,7 +293,11 @@ func recordOpened(cfg config) error {
 		prevName = cam.Name
 	}
 	var keyErr error
-	if prev, ok := findCamera(cams, prevName); ok && prev.RememberPassword {
+	prev, ok := findCamera(cams, prevName)
+	if ok {
+		cam.Detection = prev.Detection
+	}
+	if ok && prev.RememberPassword {
 		if prev.keyringUser() == cam.keyringUser() {
 			cam.RememberPassword = true
 		} else if err := prev.dropPassword(); err != nil {
@@ -302,4 +320,39 @@ func recordOpened(cfg config) error {
 		}
 	}
 	return errors.Join(keyErr, saveCameras(path, rememberCamera(cams, cam, cfg.replaces)))
+}
+
+// cameraDetectionFor returns the detection settings of the camera called
+// name, reporting problems on stderr.
+func cameraDetectionFor(name string) cameraDetection {
+	path, err := camerasPath()
+	if err == nil {
+		var cams []savedCamera
+		if cams, err = loadCameras(path); err == nil {
+			cam, _ := findCamera(cams, name)
+			return cam.Detection
+		}
+	}
+	fmt.Fprintf(os.Stderr, "peep: reading detection settings: %v\n", err)
+	return cameraDetection{}
+}
+
+// saveCameraDetection changes the detection settings of the camera called
+// name, keeping its place in the list.
+func saveCameraDetection(name string, det cameraDetection) error {
+	path, err := camerasPath()
+	if err != nil {
+		return err
+	}
+	cams, err := loadCameras(path)
+	if err != nil {
+		return err
+	}
+	for i := range cams {
+		if cams[i].is(name) {
+			cams[i].Detection = det
+			return saveCameras(path, cams)
+		}
+	}
+	return fmt.Errorf("no saved camera called %q", name)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -111,7 +112,7 @@ func TestSaveLoadCameras(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := loadCameras(path)
-	if err != nil || len(got) != 1 || got[0] != want[0] {
+	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], want[0]) {
 		t.Fatalf("loadCameras = %+v, %v; want %+v", got, err, want)
 	}
 }
@@ -134,7 +135,7 @@ func TestLoadLegacyCameras(t *testing.T) {
 		{Name: "192.168.50.120", Host: "192.168.50.120", Port: 554, User: "justin", Stream: "stream1", RememberPassword: true},
 		{Name: "192.168.50.120-2", Host: "192.168.50.120", Port: 554, Stream: "stream2"},
 	}
-	if len(cams) != len(want) || cams[0] != want[0] || cams[1] != want[1] {
+	if len(cams) != len(want) || !reflect.DeepEqual(cams, want) {
 		t.Fatalf("loadCameras = %+v; want %+v", cams, want)
 	}
 	// The keyring entry is keyed by connection, so it survives migration.
@@ -183,7 +184,7 @@ func TestPickerWizard(t *testing.T) {
 		t.Fatalf("wizard did not finish; step %d, err %q", m.step, m.err)
 	}
 	want := config{camera: "door", host: "cam", port: 8554, stream: "live/ch0", user: "admin", pass: "s3cret", hwaccel: "auto", passChoice: passRemember}
-	if *m.result != want {
+	if !reflect.DeepEqual(*m.result, want) {
 		t.Fatalf("result = %+v; want %+v", *m.result, want)
 	}
 

@@ -18,12 +18,16 @@ import (
 type settings struct {
 	Detect bool `json:"detect"` // object detection on
 	Quiet  bool `json:"quiet"`  // save detections without notifying
+	// SaveClips saves a short video around each detection.
+	SaveClips bool `json:"save_clips"`
+	// DetectDevice is what detection runs on: "auto", "cpu" or "gpu".
+	DetectDevice string `json:"detect_device"`
 	// MaxDetectionStorage caps the size of the saved detection images, e.g.
 	// "1 GB" or "500 MB".
 	MaxDetectionStorage string `json:"max_detection_storage"`
 }
 
-var defaultSettings = settings{MaxDetectionStorage: "1 GB"}
+var defaultSettings = settings{MaxDetectionStorage: "1 GB", DetectDevice: "auto"}
 
 // settingsPath is where the settings file lives.
 func settingsPath() (string, error) {
@@ -135,6 +139,20 @@ func changeSettings(change func(*settings)) error {
 	}
 	change(&s)
 	return saveSettings(path, s)
+}
+
+// detectDevice is the detect_device setting, or "auto" if it is not one of
+// "auto", "cpu" or "gpu", which is reported on stderr.
+func (s settings) detectDevice() string {
+	d := strings.ToLower(strings.TrimSpace(s.DetectDevice))
+	switch d {
+	case "auto", "cpu", "gpu":
+		return d
+	case "":
+		return "auto"
+	}
+	fmt.Fprintf(os.Stderr, "peep: settings: detect_device %q is not auto, cpu or gpu; using auto\n", s.DetectDevice)
+	return "auto"
 }
 
 // maxDetectionBytes is the detection storage cap from the settings file, or

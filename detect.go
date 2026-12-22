@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,7 +9,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/jpeg"
 	"io"
 	"io/fs"
 	"math"
@@ -20,8 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	ort "github.com/shota3506/onnxruntime-purego/onnxruntime"
 )
 
 // The detection model is D-FINE-S (Apache-2.0), pretrained on Objects365
@@ -33,31 +31,30 @@ const (
 	modelURL    = "https://huggingface.co/onnx-community/dfine_s_obj2coco-ONNX/resolve/f69c4ca98cba7ca58aa15b3d4600867808fecf1b/onnx/model.onnx"
 	modelSHA256 = "b9e2e76610053aeeac3b2f1f685d8f9a1182a93a338f624b6c8cb7fb390cb532"
 	modelMB     = 42
-	modelInput  = 640 // the frame is stretched to this square size, in pixels
+	// modelInput is the longest side of the model's input, in pixels. The
+	// model takes any size that is a multiple of 32, and was trained at 640.
+	modelInput = 640
 
 	ortAPIVersion = 23 // ONNX Runtime 1.23 or newer
-	// ortThreads is 1 because ONNX Runtime's worker threads spin while
-	// idle and the binding cannot turn that off: 4 threads ran a model in
-	// ~70ms but used over 3 cores; 1 thread takes ~330ms on under 1 core.
-	ortThreads = 1
+
+	// Frames are analyzed in tiles so that small, distant objects keep
+	// enough pixels. Tiles are scaled by tileScale, unless that would take
+	// more than maxTiles, and are at most about maxTileInput pixels on
+	// their longest side. Neighbouring tiles share tileOverlap of their
+	// size, and a scaled-down overview of the whole region finds objects
+	// too large for one tile. At most maxParallel analyses run at once.
+	tileScale    = 0.5
+	maxTileInput = 768
+	maxTiles     = 4
+	tileOverlap  = 0.1
+	maxParallel  = 4
 
 	detectInterval = 250 * time.Millisecond // how often a frame is analyzed
 	minScore       = 0.5                    // confidence below which detections are dropped
 	minBirdScore   = 0.6                    // the same for birds, often mistaken for garden ornaments
 	nmsIoU         = 0.45                   // overlap above which boxes are merged
 
-	confirmRuns   = 2                // runs in a row an object must be seen before notifying
-	goneAfter     = 30 * time.Second // absence after which a reappearance is new
-	boxesShownFor = time.Second      // boxes stay up this long after the last run
-
-	// Places where an object has been seen are remembered until unseen
-	// for spotMemory, so that one reappearing in the same place (overlap
-	// above spotIoU), like a garden lamp taken for a bird or a parked car
-	// that flickers in and out at night, is not announced again. At most
-	// maxSpots are kept.
-	spotMemory = time.Hour
-	spotIoU    = 0.6
-	maxSpots   = 500
+	boxesShownFor = time.Second // boxes stay up this long after the last run
 
 	// Saved detection images are deleted after keepEventsFor, and the
 	// oldest pruneFraction of them while they total more than the
@@ -114,6 +111,7 @@ type detection struct {
 	class          int
 	score          float32
 	x0, y0, x1, y1 float32
+	cut            bool // touches the edge of a tile inside the region: maybe a piece of an object
 }
 
 func (d detection) label() string {
@@ -129,16 +127,20 @@ type detector struct {
 	geom   frameGeom
 	matrix yuvMatrix
 
-	rt   *ort.Runtime
-	env  *ort.Env
-	sess *ort.Session
+	eng engine // runs the model
 
 	frames     chan []byte // frames waiting to be analyzed
 	free       chan []byte // spare frame buffers
 	lastSubmit time.Time
 
-	tensor []float32 // model input, RGB planes
-	track  tracker
+	plan  atomic.Pointer[tilePlan] // where in the frame to look
+	zones atomic.Pointer[[]zonePoly]
+	clips *clipRing // set before the first frame; nil if clips are off
+	track tracker
+
+	lastAnalysis time.Time    // when the model last ran
+	analyzed     atomic.Int64 // frames analyzed
+	skipped      atomic.Int64 // frames not analyzed as nothing moved
 
 	mu     sync.Mutex
 	latest []detection
@@ -148,27 +150,19 @@ type detector struct {
 	done chan struct{}
 }
 
-// newDetector loads ONNX Runtime and the model, downloading it if needed.
-func newDetector(camera string, geom frameGeom, matrix yuvMatrix) (*detector, error) {
+// newDetector loads the model, downloading it if needed, to run on device
+// (see newEngine). It looks for objects within region of the frame.
+func newDetector(camera string, geom frameGeom, matrix yuvMatrix, region image.Rectangle, device string) (*detector, error) {
 	modelPath, err := ensureModel()
 	if err != nil {
 		return nil, err
 	}
-	rt, err := ort.NewRuntime("", ortAPIVersion)
+	eng, err := newEngine(device, modelPath, planTiles(region))
 	if err != nil {
-		return nil, fmt.Errorf("loading ONNX Runtime (is it installed?): %w", err)
-	}
-	d := &detector{camera: camera, geom: geom, matrix: matrix, rt: rt}
-	if d.env, err = rt.NewEnv("peep", ort.LoggingLevelWarning); err != nil {
-		d.close()
 		return nil, err
 	}
-	if d.sess, err = rt.NewSession(d.env, modelPath, &ort.SessionOptions{IntraOpNumThreads: ortThreads}); err != nil {
-		d.close()
-		return nil, fmt.Errorf("loading %s: %w", modelPath, err)
-	}
-
-	d.tensor = make([]float32, 3*modelInput*modelInput)
+	d := &detector{camera: camera, geom: geom, matrix: matrix, eng: eng}
+	d.setRegion(region)
 	d.frames = make(chan []byte, 1)
 	d.free = make(chan []byte, 1)
 	d.free <- make([]byte, geom.frameLen())
@@ -178,18 +172,13 @@ func newDetector(camera string, geom frameGeom, matrix yuvMatrix) (*detector, er
 }
 
 func (d *detector) close() {
-	if d.frames != nil {
-		close(d.frames)
-		<-d.done
-	}
-	if d.sess != nil {
-		d.sess.Close()
-	}
-	if d.env != nil {
-		d.env.Close()
-	}
-	d.rt.Close()
+	close(d.frames)
+	<-d.done
+	d.eng.close()
 }
+
+// device names what the model runs on, e.g. "GPU".
+func (d *detector) device() string { return d.eng.name() }
 
 // submit hands a copy of an NV12 frame to the detector if it is due for
 // one and idle.
@@ -227,6 +216,13 @@ func (d *detector) run() {
 	defer close(d.done)
 	for buf := range d.frames {
 		start := time.Now()
+		if !d.due(buf, start) {
+			d.skipped.Add(1)
+			d.free <- buf
+			continue
+		}
+		d.analyzed.Add(1)
+		d.lastAnalysis = start
 		dets, err := d.analyze(buf)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "peep: detection: %v\n", err)
@@ -235,67 +231,174 @@ func (d *detector) run() {
 		d.mu.Lock()
 		d.latest, d.at, d.took = dets, now, now.Sub(start)
 		d.mu.Unlock()
-		for _, class := range d.track.update(dets, now) {
-			d.announce(buf, class, dets, now)
+		if zones := d.zones.Load(); zones != nil {
+			d.track.zones = *zones
+		}
+		if ev := d.track.update(dets, now); ev != nil {
+			d.announce(buf, ev, dets, now)
 		}
 		d.free <- buf
 	}
 }
 
-// analyze runs the model on an NV12 frame.
+// due reports whether a frame should be analyzed: when something moved,
+// something was in view at the last analysis, objects are waiting to be
+// announced, or none has run for idleAnalyze.
+func (d *detector) due(frame []byte, now time.Time) bool {
+	moved := d.plan.Load().gate.moved(frame, d.geom)
+	d.mu.Lock()
+	inView := len(d.latest) > 0
+	d.mu.Unlock()
+	return moved || inView || len(d.track.pending) > 0 || now.Sub(d.lastAnalysis) >= idleAnalyze
+}
+
+// counts returns how many frames have been analyzed and skipped.
+func (d *detector) counts() (analyzed, skipped int64) {
+	return d.analyzed.Load(), d.skipped.Load()
+}
+
+// setZones sets the alert zones, in frame pixels.
+func (d *detector) setZones(zones []zonePoly) {
+	d.zones.Store(&zones)
+}
+
+// setRegion makes later analyses look within region of the frame.
+func (d *detector) setRegion(region image.Rectangle) {
+	d.plan.Store(newTilePlan(region))
+}
+
+// analyze runs the model on each tile of an NV12 frame, at the same time,
+// and merges what they find.
 func (d *detector) analyze(frame []byte) ([]detection, error) {
-	d.prepare(frame)
-	in, err := ort.NewTensorValue(d.rt, d.tensor, []int64{1, 3, modelInput, modelInput})
-	if err != nil {
+	p := d.plan.Load()
+	found := make([][]detection, len(p.tiles))
+	errs := make([]error, len(p.tiles))
+	sem := make(chan struct{}, d.eng.parallel())
+	var wg sync.WaitGroup
+	for i, t := range p.tiles {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			found[i], errs[i] = d.analyzeTile(frame, t, p.tensors[i], p.region)
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	defer in.Close()
-	outs, err := d.sess.Run(context.Background(), map[string]*ort.Value{d.sess.InputNames()[0]: in})
-	if err != nil {
-		return nil, err
-	}
-	for _, v := range outs {
-		defer v.Close()
-	}
-	logits, err := d.output(outs, "logits", int64(len(cocoNames)))
-	if err != nil {
-		return nil, err
-	}
-	boxes, err := d.output(outs, "pred_boxes", 4)
-	if err != nil {
-		return nil, err
-	}
-	return decodeDFINE(logits, boxes, minScore, d.geom.width, d.geom.height), nil
+	return mergeDetections(slices.Concat(found...)), nil
 }
 
-// output fetches the model's output called name, checking it has the
-// given number of values in its last dimension.
-func (d *detector) output(outs map[string]*ort.Value, name string, last int64) ([]float32, error) {
-	v, ok := outs[name]
-	if !ok {
-		return nil, fmt.Errorf("model has no output %q (has %v)", name, d.sess.OutputNames())
-	}
-	out, shape, err := ort.GetTensorData[float32](v)
+// analyzeTile runs the model on one tile, using tensor for its input.
+func (d *detector) analyzeTile(frame []byte, t tile, tensor []float32, region image.Rectangle) ([]detection, error) {
+	prepareTile(tensor, frame, d.geom, d.matrix, t)
+	logits, boxes, err := d.eng.run(tensor, t.w, t.h)
 	if err != nil {
 		return nil, err
 	}
-	if len(shape) != 3 || shape[2] != last {
-		return nil, fmt.Errorf("unexpected shape %v for model output %q", shape, name)
-	}
-	return out, nil
+	return decodeDFINE(logits, boxes, minScore, t, region), nil
 }
 
-// prepare stretches an NV12 frame to the model's square input as RGB from
-// 0 to 1, averaging the luma under each input pixel.
-func (d *detector) prepare(frame []byte) {
-	g := d.geom
-	tw, th := modelInput, modelInput
-	plane := modelInput * modelInput
+// tile is a part of the frame that the model analyzes on its own.
+type tile struct {
+	src   image.Rectangle // in frame pixels
+	w, h  int             // the model input it is scaled to, multiples of 32
+	whole bool            // the overview of the whole region
+}
+
+// tilePlan is how a region of the frame is analyzed, with an input buffer
+// for each tile.
+type tilePlan struct {
+	region  image.Rectangle
+	tiles   []tile
+	tensors [][]float32
+	gate    *motionGate // only used by the detector's goroutine
+}
+
+func newTilePlan(region image.Rectangle) *tilePlan {
+	p := &tilePlan{region: region, tiles: planTiles(region), gate: newMotionGate(region)}
+	for _, t := range p.tiles {
+		p.tensors = append(p.tensors, make([]float32, 3*t.w*t.h))
+	}
+	return p
+}
+
+// planTiles divides region into tiles, keeping their aspect ratio. A region
+// small enough to be analyzed at tileScale or better in one go is one tile.
+// Otherwise it is split into a grid of overlapping tiles analyzed at
+// tileScale, or less if that would need more than maxTiles, plus an
+// overview of the whole region.
+func planTiles(region image.Rectangle) []tile {
+	w, h := float64(region.Dx()), float64(region.Dy())
+	overviewScale := modelInput / max(w, h)
+	overview := tile{src: region, w: round32(w * overviewScale), h: round32(h * overviewScale), whole: true}
+	if overviewScale >= tileScale {
+		return []tile{overview}
+	}
+	s := tileScale
+	nx, ny := 0, 0
+	for {
+		nx, ny = int(math.Ceil(w*s/maxTileInput)), int(math.Ceil(h*s/maxTileInput))
+		if nx*ny <= maxTiles {
+			break
+		}
+		s *= 0.9
+	}
+	cut := func(lo, size, n, i int) (int, int) {
+		a, b := lo+i*size/n, lo+(i+1)*size/n
+		o := int(tileOverlap * float64(size) / float64(n))
+		if i > 0 {
+			a -= o
+		}
+		if i < n-1 {
+			b += o
+		}
+		return a, b
+	}
+	var tiles []tile
+	for j := range ny {
+		y0, y1 := cut(region.Min.Y, region.Dy(), ny, j)
+		for i := range nx {
+			x0, x1 := cut(region.Min.X, region.Dx(), nx, i)
+			tiles = append(tiles, tile{
+				src: image.Rect(x0, y0, x1, y1),
+				w:   round32(float64(x1-x0) * s), h: round32(float64(y1-y0) * s),
+			})
+		}
+	}
+	return append(tiles, overview)
+}
+
+// regionRect is the region of a frame of geometry g given as fractions by
+// r, or the whole frame for nil or a region too small to analyze.
+func regionRect(r *[4]float64, g frameGeom) image.Rectangle {
+	full := image.Rect(0, 0, g.width, g.height)
+	if r == nil {
+		return full
+	}
+	w, h := float64(g.width), float64(g.height)
+	rect := image.Rect(int(r[0]*w), int(r[1]*h), int(r[2]*w), int(r[3]*h)).Intersect(full)
+	if rect.Dx() < 32 || rect.Dy() < 32 {
+		return full
+	}
+	return rect
+}
+
+// round32 rounds a size to the nearest multiple of 32, at least 32.
+func round32(v float64) int { return max(32, int(math.Round(v/32))*32) }
+
+// prepareTile scales a tile of an NV12 frame to the tile's model input, as
+// RGB planes from 0 to 1, averaging the luma under each input pixel.
+func prepareTile(dst []float32, frame []byte, g frameGeom, m yuvMatrix, t tile) {
+	plane := t.w * t.h
 	uv := frame[g.padW*g.padH:]
-	for y := range th {
-		sy0, sy1 := y*g.height/th, max((y+1)*g.height/th, y*g.height/th+1)
-		for x := range tw {
-			sx0, sx1 := x*g.width/tw, max((x+1)*g.width/tw, x*g.width/tw+1)
+	sw, sh := t.src.Dx(), t.src.Dy()
+	for y := range t.h {
+		sy0 := t.src.Min.Y + y*sh/t.h
+		sy1 := max(t.src.Min.Y+(y+1)*sh/t.h, sy0+1)
+		for x := range t.w {
+			sx0 := t.src.Min.X + x*sw/t.w
+			sx1 := max(t.src.Min.X+(x+1)*sw/t.w, sx0+1)
 			var sum, n int
 			for sy := sy0; sy < sy1; sy++ {
 				row := frame[sy*g.padW:]
@@ -306,19 +409,22 @@ func (d *detector) prepare(frame []byte) {
 			}
 			cx, cy := (sx0+sx1)/2/2, (sy0+sy1)/2/2
 			c := uv[cy*g.padW+cx*2:]
-			r, gg, b := d.matrix.rgb(uint8(sum/n), c[0], c[1])
-			i := y*modelInput + x
-			d.tensor[i], d.tensor[plane+i], d.tensor[2*plane+i] = float32(r)/255, float32(gg)/255, float32(b)/255
+			r, gg, b := m.rgb(uint8(sum/n), c[0], c[1])
+			i := y*t.w + x
+			dst[i], dst[plane+i], dst[2*plane+i] = float32(r)/255, float32(gg)/255, float32(b)/255
 		}
 	}
 }
 
-// decodeDFINE turns D-FINE's queries, each with 80 class logits and a box
-// (cx, cy, w, h as fractions of the stretched frame), into reported
-// detections in frame coordinates. D-FINE does not produce duplicates of
-// one class, but nms still stops one pickup being both a car and a truck.
-func decodeDFINE(logits, boxes []float32, minScore float32, frameW, frameH int) []detection {
+// decodeDFINE turns D-FINE's queries for tile t, each with 80 class logits
+// and a box (cx, cy, w, h as fractions of the tile), into detections in
+// frame coordinates. Boxes that touch an edge the tile shares with another
+// are marked as cut, as they may be part of a larger object.
+func decodeDFINE(logits, boxes []float32, minScore float32, t tile, region image.Rectangle) []detection {
 	n := len(cocoNames)
+	ox, oy := float32(t.src.Min.X), float32(t.src.Min.Y)
+	fw, fh := float32(t.src.Dx()), float32(t.src.Dy())
+	mx, my := fw/100, fh/100 // how near an edge counts as touching it
 	var cands []detection
 	for q := range len(boxes) / 4 {
 		best, class := float32(math.Inf(-1)), 0
@@ -333,36 +439,78 @@ func decodeDFINE(logits, boxes []float32, minScore float32, frameW, frameH int) 
 			continue
 		}
 		b := boxes[q*4 : q*4+4]
-		fw, fh := float32(frameW), float32(frameH)
 		cx, cy, w, h := b[0]*fw, b[1]*fh, b[2]*fw, b[3]*fh
-		cands = append(cands, detection{
+		d := detection{
 			class: class, score: score,
-			x0: clampF(cx-w/2, 0, fw), y0: clampF(cy-h/2, 0, fh),
-			x1: clampF(cx+w/2, 0, fw), y1: clampF(cy+h/2, 0, fh),
-		})
+			x0: ox + clampF(cx-w/2, 0, fw), y0: oy + clampF(cy-h/2, 0, fh),
+			x1: ox + clampF(cx+w/2, 0, fw), y1: oy + clampF(cy+h/2, 0, fh),
+		}
+		if !t.whole {
+			d.cut = t.src.Min.X > region.Min.X && d.x0 < ox+mx ||
+				t.src.Max.X < region.Max.X && d.x1 > ox+fw-mx ||
+				t.src.Min.Y > region.Min.Y && d.y0 < oy+my ||
+				t.src.Max.Y < region.Max.Y && d.y1 > oy+fh-my
+		}
+		cands = append(cands, d)
 	}
-	return nms(cands, nmsIoU)
+	return cands
 }
 
-// nms keeps the best of each group of boxes overlapping by more than iou.
-// Classes are ignored, so one pickup is not reported as a truck and a car.
-func nms(cands []detection, iou float32) []detection {
+// mergeDetections combines what the tiles found. Of boxes overlapping by
+// more than nmsIoU, only the most confident is kept, whatever the class, so
+// one pickup is not reported as a truck and a car. Whole boxes are
+// preferred to cut ones, and a cut box mostly inside another of its kind is
+// a piece of that object. Pieces of an object that no tile saw whole are
+// joined.
+func mergeDetections(cands []detection) []detection {
 	slices.SortFunc(cands, func(a, b detection) int {
-		switch {
-		case a.score > b.score:
+		if a.cut != b.cut {
+			if a.cut {
+				return 1
+			}
 			return -1
-		case a.score < b.score:
-			return 1
 		}
-		return 0
+		return cmp.Compare(b.score, a.score)
 	})
 	var kept []detection
 	for _, c := range cands {
-		if !slices.ContainsFunc(kept, func(k detection) bool { return overlap(k, c) > iou }) {
+		if !slices.ContainsFunc(kept, func(k detection) bool {
+			return overlap(k, c) > nmsIoU ||
+				c.cut && classKind(k.class) == classKind(c.class) && within(c, k) > 0.6
+		}) {
 			kept = append(kept, c)
 		}
 	}
+	for joined := true; joined; {
+		joined = false
+		for i := 0; i < len(kept) && !joined; i++ {
+			for j := i + 1; j < len(kept); j++ {
+				a, b := kept[i], kept[j]
+				if a.cut && b.cut && classKind(a.class) == classKind(b.class) && overlap(a, b) > 0 {
+					if b.score > a.score {
+						a.class, a.score = b.class, b.score
+					}
+					a.x0, a.y0, a.x1, a.y1 = min(a.x0, b.x0), min(a.y0, b.y0), max(a.x1, b.x1), max(a.y1, b.y1)
+					kept[i] = a
+					kept = slices.Delete(kept, j, j+1)
+					joined = true
+					break
+				}
+			}
+		}
+	}
 	return kept
+}
+
+// within is the fraction of a's area that is inside b.
+func within(a, b detection) float32 {
+	iw := min(a.x1, b.x1) - max(a.x0, b.x0)
+	ih := min(a.y1, b.y1) - max(a.y0, b.y0)
+	area := (a.x1 - a.x0) * (a.y1 - a.y0)
+	if iw <= 0 || ih <= 0 || area <= 0 {
+		return 0
+	}
+	return iw * ih / area
 }
 
 // overlap is the intersection over union of two boxes.
@@ -378,176 +526,70 @@ func overlap(a, b detection) float32 {
 
 func clampF(v, lo, hi float32) float32 { return max(lo, min(v, hi)) }
 
-// tracker decides when a class has newly appeared: seen in confirmRuns
-// analyses in a row after being absent for goneAfter. Objects that stay in
-// view, like a parked car, are announced once, and so are objects that
-// come and go without moving.
-type tracker struct {
-	classes map[int]*classState
-	spots   []spot
-}
-
-type classState struct {
-	streak      int
-	streakStart time.Time // when the current run of sightings began
-	lastSeen    time.Time
-	present     bool
-}
-
-// spot is a place where an object of a class has been seen.
-type spot struct {
-	det                 detection // the latest sighting there
-	firstSeen, lastSeen time.Time
-}
-
-// update records one analysis and returns the classes that just appeared.
-func (t *tracker) update(dets []detection, now time.Time) []int {
-	if t.classes == nil {
-		t.classes = map[int]*classState{}
-	}
-	seen := map[int]bool{}
-	for _, d := range dets {
-		seen[d.class] = true
-	}
-	var appeared []int
-	for class := range seen {
-		st := t.classes[class]
-		if st == nil {
-			st = &classState{}
-			t.classes[class] = st
-		}
-		if st.streak == 0 {
-			st.streakStart = now
-		}
-		st.streak++
-		st.lastSeen = now
-		if !st.present && st.streak >= confirmRuns {
-			st.present = true
-			if t.moved(dets, class, st.streakStart) {
-				appeared = append(appeared, class)
-			}
-		}
-	}
-	t.updateSpots(dets, now)
-	for class, st := range t.classes {
-		if seen[class] {
-			continue
-		}
-		st.streak = 0
-		if st.present && now.Sub(st.lastSeen) > goneAfter {
-			st.present = false
-		}
-	}
-	slices.Sort(appeared)
-	return appeared
-}
-
-// moved reports whether any detection of class is somewhere new: not at a
-// spot where one was seen before since.
-func (t *tracker) moved(dets []detection, class int, since time.Time) bool {
-	for _, d := range dets {
-		if d.class != class {
-			continue
-		}
-		i := t.spotOf(d)
-		if i < 0 || !t.spots[i].firstSeen.Before(since) {
-			return true
-		}
-	}
-	return false
-}
-
-// spotOf returns the index of the spot d is at, or -1.
-func (t *tracker) spotOf(d detection) int {
-	best, bestIoU := -1, float32(spotIoU)
-	for i, s := range t.spots {
-		if s.det.class == d.class {
-			if iou := overlap(s.det, d); iou > bestIoU {
-				best, bestIoU = i, iou
-			}
-		}
-	}
-	return best
-}
-
-// updateSpots records where dets were seen and forgets old spots.
-func (t *tracker) updateSpots(dets []detection, now time.Time) {
-	for _, d := range dets {
-		if i := t.spotOf(d); i >= 0 {
-			t.spots[i].det, t.spots[i].lastSeen = d, now
-		} else {
-			t.spots = append(t.spots, spot{det: d, firstSeen: now, lastSeen: now})
-		}
-	}
-	t.spots = slices.DeleteFunc(t.spots, func(s spot) bool { return now.Sub(s.lastSeen) > spotMemory })
-	if len(t.spots) > maxSpots {
-		slices.SortFunc(t.spots, func(a, b spot) int { return b.lastSeen.Compare(a.lastSeen) })
-		t.spots = t.spots[:maxSpots]
-	}
-}
-
-// announce saves the frame with its boxes and, unless quiet, shows a
-// notification that class was detected.
-func (d *detector) announce(frame []byte, class int, dets []detection, now time.Time) {
-	var best float32
-	count := 0
-	for _, det := range dets {
-		if det.class == class {
-			count++
-			best = max(best, det.score)
-		}
-	}
-	path, err := d.saveEvent(frame, class, dets, now)
+// announce saves the frame with its boxes and shows a notification that
+// the objects of ev have appeared, unless it is quiet or ev is not worth one.
+func (d *detector) announce(frame []byte, ev *event, dets []detection, now time.Time) {
+	path, thumb, err := d.saveEvent(frame, ev.objs, dets, now)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "peep: saving detection: %v\n", err)
 		return
 	}
-	name := cocoNames[class]
-	summary := strings.ToUpper(name[:1]) + name[1:] + " detected"
-	if count > 1 {
-		summary = fmt.Sprintf("%d × %s detected", count, name)
+	summary := eventSummary(ev.objs)
+	where := d.camera
+	if ev.zone != "" {
+		where += " · " + ev.zone
 	}
-	body := fmt.Sprintf("%s · %s · %.0f%% confident", d.camera, now.Format("15:04:05"), best*100)
-	fmt.Fprintf(os.Stderr, "peep: %s (%s)\n", strings.ToLower(summary), path)
-	if d.quiet.Load() {
+	body := fmt.Sprintf("%s · %s · %.0f%% confident", where, now.Format("15:04:05"), ev.objs[0].score*100)
+	outside := ""
+	if !ev.notify {
+		outside = " outside the alert zones"
+	} else if ev.zone != "" {
+		outside = " in " + ev.zone
+	}
+	fmt.Fprintf(os.Stderr, "peep: %s%s (%s)\n", strings.ToLower(summary[:1])+summary[1:], outside, path)
+	clip := ""
+	if d.clips != nil {
+		clip = strings.TrimSuffix(path, ".jpg") + ".mp4"
+		go func() {
+			if err := d.clips.saveClip(now, clip); err != nil {
+				fmt.Fprintf(os.Stderr, "peep: saving clip: %v\n", err)
+			}
+		}()
+	}
+	if d.quiet.Load() || !ev.notify {
 		return
 	}
-	err = notifyImage(notification{image: path, summary: summary, body: body, category: "device"})
+	err = notifyImage(notification{image: path, thumb: thumb, clip: clip, summary: summary, body: body, category: "device"})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "peep: detection notification: %v\n", err)
 	}
 }
 
-// saveEvent writes the full frame, with boxes around the detections, as a
-// JPEG in the events directory.
-func (d *detector) saveEvent(frame []byte, class int, dets []detection, now time.Time) (string, error) {
+// saveEvent writes the full frame, with the detections outlined and
+// labelled, as a JPEG in the events directory, named after objs, and a
+// thumbnail around objs beside it. The thumbnail is "" if it could not be
+// written.
+func (d *detector) saveEvent(frame []byte, objs, dets []detection, now time.Time) (path, thumb string, err error) {
 	dir, err := eventsDir()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
+		return "", "", err
 	}
 	img := nv12ToRGBA(frame, d.geom, d.matrix)
-	thick := max(2, d.geom.width/400)
 	for _, det := range dets {
-		drawBox(img, det, kindColors[classKind(det.class)], thick)
+		drawDetection(img, det, d.geom.width)
 	}
-	name := fmt.Sprintf("%s-%s-%s.jpg", now.Format("2006-01-02-15-04-05"), safeName(d.camera), strings.ReplaceAll(cocoNames[class], " ", "-"))
-	path := filepath.Join(dir, name)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return "", err
+	base := filepath.Join(dir, fmt.Sprintf("%s-%s-%s", now.Format("2006-01-02-15-04-05"), safeName(d.camera), eventClasses(objs)))
+	if err := writeJPEG(base+".jpg", img); err != nil {
+		return "", "", err
 	}
-	err = jpeg.Encode(f, img, &jpeg.Options{Quality: 85})
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	if err := saveThumb(base+".thumb.jpg", img, objs); err != nil {
+		fmt.Fprintf(os.Stderr, "peep: saving detection thumbnail: %v\n", err)
+		return base + ".jpg", "", nil
 	}
-	if err != nil {
-		os.Remove(path)
-		return "", err
-	}
-	return path, nil
+	return base + ".jpg", base + ".thumb.jpg", nil
 }
 
 // safeName makes a camera name safe for use in a file name.
